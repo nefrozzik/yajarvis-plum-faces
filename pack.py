@@ -15,13 +15,13 @@ OUT.mkdir(exist_ok=True)
 env = os.environ.copy()
 env.setdefault("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER", "rust-lld")
 # Rust panic locations can embed the absolute path to the Cargo registry.
-prefixes = [(ROOT, "/src/plum-faces"),
+prefixes = [(ROOT, "/src/plum-lights"),
             (Path(env.get("CARGO_HOME", Path.home() / ".cargo")).resolve(), "/cargo"),
             (Path.home(), "/home/build")]
 env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
     f"--remap-path-prefix={src}={dest}" for src, dest in prefixes
 )
-subprocess.run(["cargo", "build", "--release", "--locked", "--target", TARGET, "--bin", "plum-faces"], env=env, check=True)
+subprocess.run(["cargo", "build", "--release", "--locked", "--target", TARGET, "--bin", "plum-lights"], env=env, check=True)
 meta = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1",
                                            "--filter-platform", TARGET], env=env))
 manifest = json.loads(Path("plugin.json").read_bytes())
@@ -29,7 +29,7 @@ main = manifest["main"]
 binary = (Path(meta["target_directory"]) / TARGET / "release" / main).read_bytes()
 assert binary.startswith(b"\x7fELF\x02\x01") and int.from_bytes(binary[18:20], "little") == 183
 assert manifest["version"] == next(p["version"] for p in meta["packages"] if p["id"] == meta["resolve"]["root"])
-assert manifest["id"] == "plum-faces" and manifest["arch"] == "arm64"
+assert manifest["id"] == "plum-lights" and manifest["arch"] == "arm64"
 assert ET.parse(manifest["icon"]).getroot().tag.endswith("svg")
 notices = []
 for p in sorted(meta["packages"], key=lambda p: p["name"]):
@@ -37,7 +37,7 @@ for p in sorted(meta["packages"], key=lambda p: p["name"]):
         continue
     license_text = (Path(p["manifest_path"]).parent / "LICENSE-MIT").read_text(encoding="utf-8")
     notices.append(f'{p["name"]} {p["version"]}\n{license_text}')
-runtime = {name: Path(name).read_bytes() for name in ("plugin.json", "icon.svg")}
+runtime = {name: Path(name).read_bytes() for name in ("plugin.json", "icon.svg", "palette.html")}
 runtime[main] = binary
 runtime["THIRD-PARTY.txt"] = "\n\n".join(notices).encode("utf-8")
 source = {k: v for k, v in runtime.items() if k != main}
@@ -61,6 +61,6 @@ def make(name, items):
     print(name, path.stat().st_size, "bytes")
     return hashlib.sha256(path.read_bytes()).hexdigest() + "  " + name
 
-hashes = [make("jarvis-plugin-arm64.zip", runtime), make("plum-faces-source.zip", source)]
+hashes = [make("jarvis-plugin-arm64.zip", runtime), make("plum-lights-source.zip", source)]
 (OUT / "SHA256SUMS.txt").write_text("\n".join(hashes) + "\n", encoding="ascii")
 print("ELF SHA256", hashlib.sha256(binary).hexdigest())

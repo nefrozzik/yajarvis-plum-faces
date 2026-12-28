@@ -1,11 +1,13 @@
-type Screen = [u8; 31];
+use crate::effect::Screen;
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const FB: &str = "/dev/fb0";
+const SENSOR: &str = "/sys/bus/iio/devices/iio:device0";
 const LED: &str = "/sys/class/leds/plum:white:clock";
 fn path(i: usize) -> String {
     let part = if i < 28 {
@@ -15,10 +17,64 @@ fn path(i: usize) -> String {
     };
     format!("{LED}{part}/brightness")
 }
-
 pub fn supported() -> bool {
-    (0..31).all(|n| Path::new(&path(n)).exists())
+    Path::new(&path(0)).exists()
+        && Path::new(&path(29)).exists()
+        && Path::new("/sys/class/leds/plum:red:ring1").exists()
+        && [
+            ("name", "YNDX LED ring"),
+            ("virtual_size", "3,1"),
+            ("bits_per_pixel", "24"),
+        ]
+        .iter()
+        .all(|(k, v)| {
+            fs::read_to_string(format!("/sys/class/graphics/fb0/{k}")).is_ok_and(|s| s.trim() == *v)
+        })
 }
+pub fn lux() -> Option<f32> {
+    if fs::read_to_string(format!("{SENSOR}/name")).ok()?.trim() != "ltr308als01" {
+        return None;
+    }
+    let read = |k: &str| {
+        fs::read_to_string(format!("{SENSOR}/in_intensity_{k}"))
+            .ok()?
+            .trim()
+            .parse::<f32>()
+            .ok()
+    };
+    let raw = read("raw")?;
+    let scale = read("scale")?;
+    (read("en") == Some(1.) && raw >= 0. && scale > 0.).then_some(raw * scale)
+}
+pub fn ducking() -> bool {
+    let mut b = [0; 16];
+    if fs::File::open("/tmp/soloist_duck")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_err()
+        || b[0..4] != 0x5344554bu32.to_le_bytes()
+        || b[4] == 0
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let until = i64::from_le_bytes(b[8..16].try_into().unwrap());
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        }
+        let now = ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        (1..=61000).contains(&(until - now))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 // Only map the two known ALSA *playback* sums, read-only. Validate sizes and
 // re-check the id on each poll because ALSA recreates it between streams.
 #[derive(Default)]
@@ -51,6 +107,9 @@ impl Audio {
         } else {
             (1025, 61440)
         };
+        // Unit tests never touch either of the system playback keys.
+        #[cfg(test)]
+        let key = tests::private_key(key);
         let id = unsafe { libc::shmget(key, 0, 0o444) };
         if id < 0 {
             self.mapping = None;
@@ -91,6 +150,68 @@ impl Audio {
         false
     }
 }
+fn read_fb() -> Option<[u8; 9]> {
+    let mut frame = [0; 9];
+    fs::File::open(FB).ok()?.read_exact(&mut frame).ok()?;
+    Some(frame)
+}
+fn write_fb(frame: &[u8; 9]) -> bool {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(FB)
+        .and_then(|mut f| f.write(frame))
+        .is_ok_and(|n| n == 9)
+}
+fn ready() -> bool {
+    for zone in 1..=3 {
+        for color in ["red", "green", "blue"] {
+            let name = format!("/sys/class/leds/plum:{color}:ring{zone}/trigger");
+            if !fs::read_to_string(name).is_ok_and(|s| s.contains("[led_ring_fb]")) {
+                return false;
+            }
+        }
+    }
+    true
+}
+#[derive(Default)]
+pub struct Ring {
+    last: Option<[u8; 9]>,
+    retry: Option<Instant>,
+}
+impl Ring {
+    pub fn release(&mut self) {
+        if let Some(frame) = self.last.take()
+            && Some(frame) == read_fb()
+        {
+            write_fb(&[0; 9]);
+        }
+    }
+    pub fn show(&mut self, frame: [u8; 9]) -> bool {
+        let now = Instant::now();
+        if self.retry.is_some_and(|t| t > now) {
+            return false;
+        }
+        // Do not change any system LED triggers. Yield on a foreign frame.
+        if self.last.is_none() && !ready() || read_fb() != Some(self.last.unwrap_or([0; 9])) {
+            self.last = None;
+            self.retry = Some(now + Duration::from_millis(450));
+            return false;
+        }
+        if self.last != Some(frame) {
+            if !write_fb(&frame) {
+                return false;
+            }
+            self.last = Some(frame);
+        }
+        true
+    }
+}
+impl Drop for Ring {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 const DIGITS: [u8; 10] = [63, 6, 91, 79, 102, 109, 125, 7, 127, 111];
 fn time(frame: &Screen) -> Option<u64> {
     let mut t = 0;
@@ -152,55 +273,11 @@ fn write_led(i: usize, v: u8) -> bool {
         .and_then(|mut f| f.write_all(v.to_string().as_bytes()))
         .is_ok()
 }
-// YaJarvis may stop the process during installation without sending shutdown.
-// Keep only the last clock and face frames in RAM across process restarts.
-const CACHE: &str = "/tmp/jarvisd/plum-faces-frame";
-fn remember(start: u64, clock: &Screen, face: &Screen) {
-    let mut bytes = [0u8; 70];
-    bytes[..8].copy_from_slice(&start.to_le_bytes());
-    bytes[8..39].copy_from_slice(clock);
-    bytes[39..].copy_from_slice(face);
-    let tmp = format!("{CACHE}.{}", std::process::id());
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-    {
-        if f.write_all(&bytes).is_ok() && fs::rename(&tmp, CACHE).is_ok() {
-            return;
-        }
-        let _ = fs::remove_file(tmp);
-    }
-}
-fn previous() -> Option<(u64, Screen, Screen)> {
-    let bytes: [u8; 70] = fs::read(CACHE).ok()?.try_into().ok()?;
-    let start = u64::from_le_bytes(bytes[..8].try_into().ok()?);
-    let clock: Screen = bytes[8..39].try_into().ok()?;
-    time(&clock)?;
-    if minutes().checked_sub(start)? > 1440 {
-        return None;
-    }
-    Some((start, clock, bytes[39..].try_into().ok()?))
-}
-// A partial clock refresh touches only changed segments. A volume indicator,
-// timer or other unrelated frame must keep control of the display.
-fn mixed(cur: &Screen, last: &Screen, clock: &Screen, expected: &Screen) -> bool {
-    let mut face_left = false;
-    for i in 0..28 {
-        if cur[i] == last[i] {
-            face_left |= cur[i] != 0;
-        } else if cur[i] != clock[i] && cur[i] != expected[i] {
-            return false;
-        }
-    }
-    face_left
-}
 #[derive(Default)]
 pub struct Clock {
     saved: Option<(u64, Screen)>,
     last: Screen,
     next_check: Option<Instant>,
-    checked_cache: bool,
 }
 impl Clock {
     pub fn release(&mut self) {
@@ -211,66 +288,32 @@ impl Clock {
                     write_led(i, v);
                 }
             }
-            let _ = fs::remove_file(CACHE);
         }
     }
     pub fn show(&mut self, frame: Screen) -> bool {
         let now = Instant::now();
-        let mut redraw = false;
         if self.next_check.is_none_or(|at| at <= now) || self.saved.is_none() {
             if self.saved.is_none() && self.next_check.is_some_and(|at| at > now) {
                 return false;
             }
-            self.next_check = Some(now + Duration::from_millis(160));
+            self.next_check = Some(now + Duration::from_millis(275));
             let Some(cur) = snapshot() else { return false };
-            if !self.checked_cache {
-                self.checked_cache = true;
-                if let Some((start, clock, face)) = previous()
-                    && mixed(
-                        &cur,
-                        &face,
-                        &clock,
-                        &advanced(clock, minutes().saturating_sub(start)),
-                    )
-                {
-                    self.saved = Some((start, clock));
-                    self.last = cur;
-                    redraw = true;
-                }
-            }
             if self.saved.is_none() || cur != self.last {
-                let minute = minutes();
-                if time(&cur).is_some() && self.last[..28] != cur[..28] {
-                    self.saved = Some((minute, cur));
-                } else if !self.saved.is_some_and(|(start, clock)| {
-                    mixed(
-                        &cur,
-                        &self.last,
-                        &clock,
-                        &advanced(clock, minute.saturating_sub(start)),
-                    )
-                }) {
-                    self.saved = None;
-                    return false;
+                if time(&cur).is_none() && cur[..28].iter().any(|&v| v > 0) {
+                    // Partial system updates to the colon should not stop the bars.
+                    if self.saved.is_none() || cur[..28] != self.last[..28] {
+                        self.release();
+                        return false;
+                    }
+                } else {
+                    self.saved = Some((minutes(), cur));
                 }
                 self.last = cur;
-                redraw = true;
             }
         }
-        if redraw || frame != self.last {
-            if let Some((start, clock)) = self.saved {
-                remember(start, &clock, &frame);
-            }
-            // Clear unused strokes before lighting new ones, including the colon.
-            for dark in [true, false] {
-                for (i, &v) in frame.iter().enumerate() {
-                    if (v == 0) == dark && (redraw || self.last[i] != v) && write_led(i, v) {
-                        self.last[i] = v;
-                    }
-                }
-            }
-            if redraw {
-                self.next_check = Some(now + Duration::from_millis(45));
+        for (i, &v) in frame.iter().enumerate() {
+            if self.last[i] != v && write_led(i, v) {
+                self.last[i] = v;
             }
         }
         self.last == frame
@@ -282,55 +325,74 @@ impl Drop for Clock {
     }
 }
 
-const SENSOR: &str = "/sys/bus/iio/devices/iio:device0";
-pub fn lux() -> Option<f32> {
-    if fs::read_to_string(format!("{SENSOR}/name")).ok()?.trim() != "ltr308als01" {
-        return None;
-    }
-    let read = |k: &str| {
-        fs::read_to_string(format!("{SENSOR}/in_intensity_{k}"))
-            .ok()?
-            .trim()
-            .parse::<f32>()
-            .ok()
-    };
-    let raw = read("raw")?;
-    let scale = read("scale")?;
-    (read("en") == Some(1.) && raw >= 0. && scale > 0.).then_some(raw * scale)
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn frames() -> (Screen, Screen) {
-        let clock = crate::frame(0, [6, 127, 102, 63], 65, false, 0);
-        let cat = crate::frame(9, crate::FACES[9], 120, false, 0);
-        (clock, cat)
+    #[cfg(target_os = "linux")]
+    pub(super) fn private_key(key: i32) -> i32 {
+        0x54000000 + (std::process::id() as i32 & 0x7ffff) * 2 + (key & 1)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn playback_mapping_and_reconnect() {
+        struct TestShm(i32, *mut i32);
+        impl Drop for TestShm {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::shmctl(self.0, libc::IPC_RMID, std::ptr::null_mut());
+                    libc::shmdt(self.1.cast());
+                }
+            }
+        }
+        fn create(key: i32, bytes: usize) -> TestShm {
+            let id = unsafe {
+                libc::shmget(
+                    private_key(key),
+                    bytes,
+                    libc::IPC_CREAT | libc::IPC_EXCL | 0o600,
+                )
+            };
+            assert!(id >= 0);
+            let ptr = unsafe { libc::shmat(id, std::ptr::null(), 0) };
+            let block = TestShm(id, ptr.cast());
+            assert_ne!(ptr as isize, -1);
+            block
+        }
+        let mut audio = Audio::default();
+        for (src, key, bytes) in [(0, 1025, 61440), (1, 672212, 30720)] {
+            let wrong = create(key, 4096);
+            assert!(!audio.refresh(src));
+            drop(wrong);
+            for _ in 0..2 {
+                let area = create(key, bytes);
+                assert!(audio.refresh(src));
+                assert!(!audio.refresh(src));
+                assert_eq!(audio.pcm.len(), bytes / 4);
+                let samples = unsafe { std::slice::from_raw_parts_mut(area.1, bytes / 4) };
+                for (i, v) in samples.iter_mut().enumerate() {
+                    *v = ((i as f32 * 0.006).sin() * 4500.) as i32;
+                }
+                assert!(audio.refresh(src));
+                let sound = crate::effect::Meter::default().sample(&audio.pcm, 0.033);
+                assert!(sound.bass > 0.15);
+                drop(area);
+                assert!(!audio.refresh(src));
+            }
+        }
     }
     #[test]
-    fn half_drawn_clock_is_not_a_new_scene() {
-        let (clock, face) = frames();
-        let mut cur = face;
-        cur[2] = clock[2];
-        cur[29] = 65;
-        assert!(time(&cur).is_none());
-        assert!(mixed(&cur, &face, &clock, &clock));
-        assert!(mixed(&face, &face, &clock, &clock));
-    }
-    #[test]
-    fn minute_rollover() {
-        let (clock, face) = frames();
-        let next = advanced(clock, 1);
-        assert_eq!(time(&next), Some(18 * 60 + 41));
-        let mut cur = face;
-        cur[21..28].copy_from_slice(&next[21..28]);
-        assert!(mixed(&cur, &face, &clock, &next));
-    }
-    #[test]
-    fn leave_unrelated_scene_alone() {
-        let (clock, face) = frames();
-        let mut cur = face;
-        cur[3] = 190;
-        assert!(!mixed(&cur, &face, &clock, &clock));
-        assert!(!mixed(&[0; 31], &face, &clock, &clock));
+    fn clock_rollover() {
+        let mut f = [0; 31];
+        for (i, d) in [2, 3, 5, 9].into_iter().enumerate() {
+            for k in 0..7 {
+                if DIGITS[d] & (1 << k) != 0 {
+                    f[i * 7 + k] = 71;
+                }
+            }
+        }
+        assert_eq!(time(&f), Some(1439));
+        assert_eq!(time(&advanced(f, 2)), Some(1));
+        assert_eq!(advanced([0; 31], 3), [0; 31]);
     }
 }

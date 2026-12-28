@@ -1,475 +1,409 @@
 mod device;
-mod protocol;
-mod symbols;
-
-use protocol::{read, write};
+mod effect;
+mod palette;
+mod soloist;
+#[cfg(test)]
+mod tests;
+use effect::{Animation, Meter, Settings};
 use serde_json::{Value, json};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read, Write},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
-// A top, B/C right, D base, E/F left, G centre. The two middle digits form one mouth.
-const FACES: [[u8; 4]; 10] = [
-    [99, 24, 12, 99],
-    [99, 24, 12, 64],
-    [64, 8, 8, 64],
-    [63, 88, 76, 63],
-    [35, 24, 12, 35],
-    [99, 64, 64, 92],
-    [92, 80, 68, 92],
-    [54, 72, 72, 54],
-    [63, 8, 8, 99],
-    [35, 28, 28, 35],
-];
-fn frame(idx: usize, mut masks: [u8; 4], level: u8, blink: bool, ms: u64) -> [u8; 31] {
-    if blink {
-        let t = ms % 7300;
-        if (2150..2300).contains(&t) || (5570..5740).contains(&t) || (5900..6040).contains(&t) {
-            if let (Some(first), Some(last)) = (
-                masks.iter().position(|&x| x != 0),
-                masks.iter().rposition(|&x| x != 0),
-            ) && first != last
-            {
-                masks[first] = 64;
-                masks[last] = 64;
-            }
-        } else if idx == 2 && t > 6400 {
-            masks[0] = 92;
-            masks[3] = 92;
-        } else if idx == 1 && t > 4200 {
-            masks[0] = 64;
-            masks[3] = 99;
-        }
-    }
-    std::array::from_fn(|i| {
-        if i < 28 && masks[i / 7] & (1 << (i % 7)) != 0 {
-            level
-        } else {
-            0
-        }
-    })
-}
-fn seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+fn load(name: &str) -> Value {
+    fs::read(name)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default()
-        .as_secs()
 }
-struct State {
-    labels: Vec<String>,
-    selected: usize,
-    custom: Result<[u8; 4], String>,
-    custom_name: String,
-    brightness: u8,
-    blink: bool,
-    auto: bool,
-    minimum: u8,
-    daylight: f32,
-    time: u64,
-    music: bool,
-    since: Instant,
-    until: Instant,
-    enabled: bool,
-    done: bool,
-    status: String,
+fn save(name: &str, v: &Value) -> Result<(), String> {
+    let next = format!("{name}.new");
+    fs::write(&next, v.to_string())
+        .and_then(|_| fs::rename(next, name))
+        .map_err(|_| "Не удалось сохранить состояние в каталоге плагина".into())
 }
-impl State {
-    fn new() -> Self {
-        let j: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        let labels = serde_json::from_value(j["settings"][0]["options"].clone()).unwrap();
-        let now = Instant::now();
-        Self {
-            labels,
-            selected: 9,
-            custom: symbols::parse(""),
-            custom_name: String::new(),
-            brightness: 255,
-            blink: true,
-            auto: true,
-            minimum: 13,
-            daylight: 200.,
-            time: 0,
-            music: true,
-            since: now,
-            until: now,
-            enabled: fs::read("faces-state").as_deref().ok() != Some(b"off"),
-            done: false,
-            status: "Ожидание часов".into(),
-        }
-    }
-    fn configure(&mut self, v: &Value) {
-        let n = |key: &str, d: u64, min, max| v[key].as_u64().unwrap_or(d).clamp(min, max);
-        self.selected = self
-            .labels
-            .iter()
-            .position(|label| v["face"] == label.as_str())
-            .unwrap_or(9);
-        let input = v["symbols"].as_str().unwrap_or("");
-        self.custom = symbols::parse(input);
-        self.custom_name = input
-            .chars()
-            .take(4)
-            .map(|c| if c.is_whitespace() { '·' } else { c })
-            .collect();
-        self.brightness = ((n("brightness", 100, 1, 100) * 255 + 50) / 100) as u8;
-        self.minimum = (((n("minimum", 5, 1, 100) * 255 + 50) / 100) as u8).min(self.brightness);
-        self.daylight = n("daylight", 200, 10, 1000) as f32;
-        self.time = n("time", 0, 0, 30);
-        self.auto = v["auto"].as_bool().unwrap_or(true);
-        self.music = v["music"].as_bool().unwrap_or(true);
-        self.blink = v["blink"].as_bool().unwrap_or(true);
-        self.since = Instant::now();
-    }
-    fn masks(&self) -> Option<[u8; 4]> {
-        FACES
-            .get(self.selected)
-            .copied()
-            .or_else(|| self.custom.as_ref().ok().copied())
-    }
-    fn label(&self) -> &str {
-        if self.selected == FACES.len() {
-            &self.custom_name
-        } else {
-            &self.labels[self.selected]
-        }
-    }
-    fn target(&self, lux: Option<f32>) -> f32 {
-        let max = self.brightness as f32;
-        let low = self.minimum as f32;
-        match lux {
-            Some(l) if self.auto && l.is_finite() && l >= 0. => {
-                low + (max - low) * (l.ln_1p() / self.daylight.ln_1p()).min(1.)
-            }
-            _ => max,
-        }
-    }
-    fn action(&mut self, a: &str) -> Result<String, String> {
-        if matches!(a, "status" | "show")
-            && self.selected == FACES.len()
-            && let Err(e) = &self.custom
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Ring,
+    Eq,
+    Both,
+}
+
+fn voice_action(text: &str) -> Option<(Target, bool)> {
+    let text = text.to_lowercase().replace('ё', "е");
+    let words = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>();
+    let words = words.strip_suffix(&["пожалуйста"]).unwrap_or(&words);
+    let (verb, object) = words.split_first()?;
+    let on = match *verb {
+        "включи" | "включить" => true,
+        "выключи" | "выключить" | "отключи" | "отключить" => false,
+        _ => return None,
+    };
+    let target = match object {
+        ["кольцо"] => Target::Ring,
+        ["эквалайзер"] => Target::Eq,
+        ["светомузыку"] | ["все", "вместе"] => Target::Both,
+        ["кольцо", "и", "эквалайзер", tail @ ..] | ["эквалайзер", "и", "кольцо", tail @ ..]
+            if tail.is_empty() || tail == ["вместе"] =>
         {
-            return Err(e.clone());
+            Target::Both
         }
-        if a == "status" {
-            return Ok(self.status.clone());
+        _ => return None,
+    };
+    Some((target, on))
+}
+#[derive(Clone)]
+struct Control {
+    cfg: Settings,
+    ring: bool,
+    eq: bool,
+    until: Instant,
+    stop: bool,
+}
+impl Control {
+    fn new(params: &Value, old: Value) -> Self {
+        Self {
+            cfg: palette::configured(params),
+            ring: old["ring"].as_bool().unwrap_or(true),
+            eq: old["eq"].as_bool().unwrap_or(true),
+            until: Instant::now(),
+            stop: false,
         }
-        let on = match a {
-            "next" | "show" => true,
-            "clock" => false,
-            _ => return Err("Нет такой кнопки".into()),
-        };
-        if self.enabled != on {
-            fs::write("faces-state.new", if on { "on" } else { "off" })
-                .and_then(|_| fs::rename("faces-state.new", "faces-state"))
-                .map_err(|_| "Не удалось сохранить выбор".to_string())?;
-            self.enabled = on;
-        }
-        if a == "next" {
-            self.selected = (self.selected + 1) % self.labels.len();
-            if self.masks().is_none() {
-                self.selected = 0;
-            }
-        }
-        self.since = Instant::now();
-        Ok(if on {
-            format!("Выбрано выражение «{}»", self.label())
-        } else {
-            "Экран возвращён часам".into()
-        })
     }
-    fn event(&mut self, v: &Value) {
-        let ms = match v["type"].as_str().unwrap_or("") {
-            "dialog.listening" | "dialog.thinking" | "dialog.speaking_start" => 90000,
+    fn switch(&mut self, target: Target, on: bool) -> Result<String, String> {
+        let r = if target == Target::Eq { self.ring } else { on };
+        let e = if target == Target::Ring { self.eq } else { on };
+        if r != self.ring || e != self.eq {
+            save("power.json", &json!({"ring":r,"eq":e}))?;
+        }
+        self.ring = r;
+        self.eq = e;
+        Ok(match (target, on) {
+            (Target::Both, true) if self.cfg.style == 11 => {
+                "Кольцо включено. Для эквалайзера выберите рисунок вместо штатного экрана Алисы."
+            }
+            (Target::Both, true) => "Кольцо и эквалайзер включены",
+            (Target::Both, false) => "Кольцо и эквалайзер выключены",
+            (Target::Eq, true) if self.cfg.style == 11 => {
+                "Выбран штатный экран Алисы. Для полос выберите рисунок в настройках."
+            }
+            (Target::Eq, true) => "Эквалайзер включён",
+            (Target::Eq, false) => "Эквалайзер выключен",
+            (Target::Ring, true) => "Кольцо включено",
+            (Target::Ring, false) => "Кольцо выключено",
+        }
+        .into())
+    }
+    fn event(&mut self, name: &str) {
+        let ms = match name {
+            "dialog.listening" | "dialog.thinking" | "dialog.speaking_start" => 90_000,
             "dialog.ended" => 500,
-            "dialog.speaking_end" => 12000,
+            "dialog.speaking_end" => 12_000,
             _ => return,
         };
         self.until = Instant::now() + Duration::from_millis(ms);
     }
 }
-type Shared = Arc<Mutex<State>>;
-fn animate(state: Shared, dry: bool) {
-    let mut display = device::Clock::default();
-    let mut audio = [device::Audio::default(), device::Audio::default()];
-    let mut quiet = Instant::now();
-    // Let the outgoing plugin and the installer's short-lived probe finish.
-    let start_at = quiet + Duration::from_millis(350);
-    let mut poll = quiet;
-    let mut sample_at = quiet;
-    let mut previous = quiet;
-    let mut sensor = None;
-    let mut current: Option<f32> = None;
+#[derive(Default)]
+struct Report {
+    light: Option<f32>,
+    factor: f32,
+    music: bool,
+    ring: bool,
+    eq: bool,
+    blocked: bool,
+    other: bool,
+    frames: u64,
+}
+fn report_summary(c: &Control, r: &Report) -> String {
+    let light = if !c.cfg.auto {
+        "вручную".to_owned()
+    } else if r.light.is_none() {
+        "датчик недоступен, вручную".to_owned()
+    } else {
+        format!("{:.0}% от заданной", r.factor * 100.)
+    };
+    let ring = if !c.ring {
+        "выключено"
+    } else if r.blocked {
+        "ожидает освобождения"
+    } else if r.other {
+        "занято системой"
+    } else if r.ring {
+        "работает"
+    } else {
+        "включено"
+    };
+    let eq = if !c.eq {
+        "выключен"
+    } else if c.cfg.style == 11 {
+        "штатный режим"
+    } else if r.eq {
+        "работает"
+    } else {
+        "включён"
+    };
+    let signal = if r.music {
+        "Есть сигнал"
+    } else {
+        "Ожидание музыки"
+    };
+    format!("{signal}. Кольцо — {ring}, экран — {eq}. Яркость — {light}.")
+}
+type Shared = Arc<Mutex<Control>>;
+type Diagnostics = Arc<Mutex<Report>>;
 
+fn worker(control: Shared, report: Diagnostics, dry: bool) {
+    let mut audio = device::Audio::default();
+    let mut ring = device::Ring::default();
+    let mut lease = soloist::Lease::default();
+    let mut last_request = None;
+    let mut clock = device::Clock::default();
+    let mut meter = Meter::default();
+    let mut anim = Animation::default();
+    let start = Instant::now();
+    let (mut last, mut sensor_at, mut guard_at, mut screen_at, mut grace) =
+        (start, start, start, start, start);
+    let mut ambient = None;
+    let mut factor = 0f32;
+    let mut blocked = false;
+    let mut source = usize::MAX;
+    let mut active = false;
+    let mut frames = 0u64;
+    let mut last_signal: Option<Instant> = None;
+    let mut last_sound = effect::Sound::default();
+    let mut last_change = start;
     loop {
         let now = Instant::now();
-        let (done, on, paused, music, clock, idx, masks, level, blink, ms, auto) = {
-            let s = state.lock().unwrap();
-            let age = s.since.elapsed();
-            if !s.auto || !s.enabled {
-                sensor = None;
-                sample_at = now;
-            } else if !dry && now >= sample_at {
-                sensor = device::lux().filter(|x| x.is_finite() && *x >= 0.);
-                sample_at = now + Duration::from_millis(800);
-            }
-            let target = s.target(sensor);
-            let dt = now.duration_since(previous).as_secs_f32();
-            previous = now;
-            let filtered = if s.auto && s.enabled {
-                let old = current.unwrap_or(target);
-                (old + (target - old) * (1. - (-dt / 1.5).exp()))
-                    .clamp(s.minimum as f32, s.brightness as f32)
-            } else {
-                target
-            };
-            current = s.enabled.then_some(filtered);
-            (
-                s.done,
-                s.enabled,
-                now < s.until,
-                s.music,
-                seconds() % 60 < s.time,
-                s.selected,
-                s.masks(),
-                filtered.round() as u8,
-                s.blink,
-                age.as_millis() as u64,
-                s.auto,
-            )
-        };
-        if done {
+        let c = control.lock().unwrap().clone();
+        if c.stop {
             break;
         }
-        if on && music && !dry && now >= poll {
-            poll = now + Duration::from_millis(100);
-            for (source, a) in audio.iter_mut().enumerate() {
-                if a.refresh(source) && a.pcm.iter().any(|v| v.unsigned_abs() > 4) {
-                    quiet = now + Duration::from_millis(1200);
-                }
+        let s = &c.cfg;
+        let dt = (now - last).as_secs_f32().clamp(0.005, 0.12);
+        last = now;
+        if now >= sensor_at {
+            ambient = device::lux();
+            sensor_at = now + Duration::from_millis(800);
+        }
+        let target = effect::ambient(ambient, s);
+        if factor == 0. || !s.auto {
+            factor = target;
+        } else {
+            factor += (target - factor) * (1. - (-dt / 1.65).exp());
+        }
+        if !dry && (now >= guard_at || last_request != Some(c.ring)) {
+            if !c.ring {
+                ring.release();
             }
+            blocked = !lease.sync(c.ring);
+            last_request = Some(c.ring);
+            guard_at = now + Duration::from_millis(if blocked { 80 } else { 220 });
         }
-        let idle = if !on {
-            Some("Рожицы выключены")
-        } else if now < start_at {
-            Some("Ожидаю готовности дисплея")
-        } else if masks.is_none() {
-            Some("Исправьте знаки в настройках рожицы")
-        } else if paused {
-            Some("Идёт диалог")
-        } else if music && now < quiet {
-            Some("Экран свободен для музыки")
-        } else if clock {
-            Some("Показываю время")
-        } else {
-            None
-        };
-        let msg = if let Some(m) = idle {
-            display.release();
-            Some(m)
-        } else if dry || display.show(frame(idx, masks.unwrap_or_default(), level, blink, ms)) {
-            None
-        } else {
-            Some("Ожидаю свободный дисплей с часами")
-        };
-        {
-            let mut s = state.lock().unwrap();
-            s.status = msg.map(str::to_owned).unwrap_or_else(|| {
-                let desc = match (auto, sensor) {
-                    (true, Some(x)) => format!("автояркость, {x:.1} лк"),
-                    (true, None) => "датчик недоступен".to_string(),
-                    _ => "ручная яркость".to_string(),
-                };
-                format!(
-                    "На экране «{}» · {} % · {desc}",
-                    s.label(),
-                    (u32::from(level) * 100 + 127) / 255
-                )
-            });
+        if device::ducking() {
+            grace = now + Duration::from_millis(450);
         }
-        thread::sleep(Duration::from_millis(if on && idle.is_none() {
-            50
-        } else {
-            100
-        }));
+        let want_ring = c.ring && !blocked;
+        let want_clock = c.eq && s.style != 11;
+        let allow = (want_ring || want_clock) && now >= c.until && now >= grace;
+        if source != s.source || !allow {
+            source = s.source;
+            last_signal = None;
+            audio = device::Audio::default();
+        }
+        if allow && audio.refresh(source) {
+            last_change = now;
+            let sound = meter.sample(&audio.pcm, dt);
+            if sound.loud > 0.005 {
+                last_signal = Some(now);
+            }
+            last_sound = sound;
+        } else if now.duration_since(last_change).as_millis() > 155 {
+            last_sound = effect::Sound::default();
+        }
+        let playing = allow && last_signal.is_some_and(|t| (now - t).as_millis() < 425);
+        let (mut ring_ok, mut eq_ok) = (false, false);
+        if playing {
+            if want_ring {
+                let fb = anim.ring(s, last_sound, dt, factor);
+                ring_ok = dry || ring.show(fb);
+            } else {
+                ring.release();
+            }
+            if want_clock {
+                if now >= screen_at {
+                    let frame = anim.screen(s, last_sound, dt, factor);
+                    screen_at = now + Duration::from_millis(32);
+                    eq_ok = dry || clock.show(frame);
+                } else {
+                    eq_ok = report.lock().unwrap().eq;
+                }
+            } else {
+                clock.release();
+            }
+            frames += 1;
+        } else if active {
+            ring.release();
+            clock.release();
+            meter = Meter::default();
+            anim = Animation::default();
+        }
+        active = playing;
+        *report.lock().unwrap() = Report {
+            light: ambient,
+            factor,
+            music: playing,
+            ring: ring_ok,
+            eq: eq_ok,
+            blocked,
+            other: playing && want_ring && !ring_ok,
+            frames,
+        };
+        let period = if playing { 33 } else { 115 };
+        thread::sleep(Duration::from_millis(period).saturating_sub(now.elapsed()));
     }
-    display.release();
+    ring.release();
+    clock.release();
+    if !dry {
+        lease.finish();
+    }
+}
+
+fn handle(
+    method: &str,
+    p: &Value,
+    control: &Shared,
+    report: &Diagnostics,
+) -> Result<Value, String> {
+    match method {
+        "configure" => {
+            control.lock().unwrap().cfg = palette::configured(p);
+            Ok(Value::Null)
+        }
+        "event" => {
+            control
+                .lock()
+                .unwrap()
+                .event(p["type"].as_str().unwrap_or(""));
+            Ok(Value::Null)
+        }
+        "voice.command" => {
+            let Some((target, on)) = p["text"].as_str().and_then(voice_action) else {
+                return Ok(json!({"status":"declined"}));
+            };
+            Ok(match control.lock().unwrap().switch(target, on) {
+                Ok(answer) => json!({"status":"handled","answer":answer}),
+                Err(answer) => json!({"status":"failed","answer":answer}),
+            })
+        }
+        "panel.action" => {
+            let a = p["action"].as_str().unwrap_or("");
+            if a == "colors" {
+                return palette::choose(&mut control.lock().unwrap().cfg, p);
+            }
+            let message = match a {
+                "eq-on" | "eq-off" | "ring-on" | "ring-off" => control.lock().unwrap().switch(
+                    if a.starts_with("eq-") {
+                        Target::Eq
+                    } else {
+                        Target::Ring
+                    },
+                    a.ends_with("-on"),
+                )?,
+                "status" => report_summary(&control.lock().unwrap(), &report.lock().unwrap()),
+                _ => return Err("Действие недоступно".into()),
+            };
+            Ok(json!({"message":message}))
+        }
+        _ => Ok(Value::Null),
+    }
+}
+// YaJarvis process API 1. u32 little-endian length and one JSON object per call.
+fn read(r: &mut impl Read) -> io::Result<Value> {
+    let mut len = [0; 4];
+    r.read_exact(&mut len)?;
+    let len = u32::from_le_bytes(len) as usize;
+    if !(1..=4 << 20).contains(&len) {
+        return Err(io::Error::other("invalid frame"));
+    }
+    let mut b = vec![0; len];
+    r.read_exact(&mut b)?;
+    serde_json::from_slice(&b).map_err(io::Error::other)
+}
+fn write(w: &mut impl Write, v: Value) -> io::Result<()> {
+    let b = v.to_string();
+    w.write_all(&(b.len() as u32).to_le_bytes())?;
+    w.write_all(b.as_bytes())?;
+    w.flush()
 }
 fn main() -> io::Result<()> {
-    let dry = std::env::args().nth(1).as_deref() == Some("--dry-run");
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let dry = mode == "--dry-run" || mode == "--check";
+    if mode == "--check" {
+        let mut a = device::Audio::default();
+        let mut meter = Meter::default();
+        let mut changed = 0;
+        let mut sound = 0;
+        for _ in 0..15 {
+            if a.refresh(0) {
+                changed += 1;
+                if meter.sample(&a.pcm, 0.04).loud > 0.005 {
+                    sound += 1;
+                }
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        println!(
+            "{}",
+            json!({"supported":device::supported(),"sensor":device::lux(),"blocked":soloist::blocked(),
+            "playback_frames":a.pcm.len()/2,"changed":changed,"signal":sound,"dialog":device::ducking()})
+        );
+        return Ok(());
+    }
     let (mut r, mut w) = (io::stdin().lock(), io::stdout().lock());
-    let init = read(&mut r)?;
-    if init["method"] != "init" || init["params"]["api"] != 1 {
+    let first = read(&mut r)?;
+    if first["method"] != "init" || first["params"]["api"] != 1 {
         return write(&mut w, json!({"error":"Нужен YaJarvis API 1"}));
     }
     if !dry && !device::supported() {
-        return write(&mut w, json!({"error":"Нужна Станция Лайт 2 с часами"}));
+        return write(
+            &mut w,
+            json!({"error":"Нужна Станция Лайт 2 с часами (Plum), кольцом 3×1 и дисплеем."}),
+        );
     }
-    let mut s = State::new();
-    s.configure(&init["params"]["settings"]);
-    let state = Arc::new(Mutex::new(s));
-    let shared = state.clone();
-    let render = thread::spawn(move || animate(shared, dry));
+    let c = Arc::new(Mutex::new(Control::new(
+        &first["params"]["settings"],
+        load("power.json"),
+    )));
+    let state = Arc::new(Mutex::new(Report::default()));
+    let (a, b) = (c.clone(), state.clone());
+    let render = thread::spawn(move || worker(a, b, dry));
     let result = (|| -> io::Result<()> {
         write(&mut w, json!({"result":{"api":1,"tools":[]}}))?;
         while let Ok(req) = read(&mut r) {
-            let p = &req["params"];
-            let reply = {
-                let mut s = state.lock().unwrap();
-                match req["method"].as_str().unwrap_or("") {
-                    "shutdown" => break,
-                    "panel.action" => match s.action(p["action"].as_str().unwrap_or("")) {
-                        Ok(m) => json!({"result":{"message":m}}),
-                        Err(e) => json!({"error":e}),
-                    },
-                    "configure" => {
-                        s.configure(p);
-                        json!({"result":null})
-                    }
-                    "event" => {
-                        s.event(p);
-                        json!({"result":null})
-                    }
-                    _ => json!({"result":null}),
-                }
+            let method = req["method"].as_str().unwrap_or("");
+            if method == "shutdown" {
+                break;
+            }
+            let reply = match handle(method, &req["params"], &c, &state) {
+                Ok(result) => json!({"result":result}),
+                Err(err) => json!({"error":err}),
             };
             write(&mut w, reply)?;
         }
         Ok(())
     })();
-    state.lock().unwrap().done = true;
+    c.lock().unwrap().stop = true;
     let _ = render.join();
+    if dry {
+        eprintln!("dry-run frames: {}", state.lock().unwrap().frames);
+    }
     result
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn expressions() {
-        let mut s = State::new();
-        assert_eq!(s.labels.len(), FACES.len() + 1);
-        for i in 0..FACES.len() {
-            s.configure(&json!({"face":s.labels[i],"brightness":255}));
-            assert_eq!(s.selected, i);
-            assert_eq!(s.brightness, 255);
-            let f = frame(i, FACES[i], 54, false, 0);
-            assert_eq!(&f[28..], &[0, 0, 0]);
-            assert!(f[..28].chunks(7).all(|c| c.contains(&54)));
-            for j in 0..i {
-                assert_ne!(f, frame(j, FACES[j], 54, false, 0));
-            }
-        }
-    }
-    #[test]
-    fn blink() {
-        assert_ne!(
-            frame(0, FACES[0], 40, true, 2200),
-            frame(0, FACES[0], 40, false, 2200)
-        );
-    }
-    #[test]
-    fn blink_respects_layout() {
-        for txt in ["oo", " oo", "  oo", "o o", "o  o", "o)o", "  o"] {
-            let mask = symbols::parse(txt).unwrap();
-            let f = frame(FACES.len(), mask, 70, true, 2200);
-            for (i, digit) in f[..28].chunks(7).enumerate() {
-                assert_eq!(digit.contains(&70), mask[i] != 0);
-            }
-        }
-        let close = frame(FACES.len(), symbols::parse("oo").unwrap(), 70, true, 2200);
-        assert_eq!((close[6], close[13], close[20], close[27]), (70, 70, 0, 0));
-    }
-    #[test]
-    fn static_faces() {
-        let mut s = State::new();
-        for name in s.labels.clone() {
-            s.configure(&json!({"face":name,"symbols":"T_T","blink":false,"auto":true}));
-            assert!(!s.blink && s.auto);
-            let f = |ms| frame(s.selected, s.masks().unwrap(), 90, s.blink, ms);
-            for t in (0..7300).step_by(50) {
-                assert_eq!(f(t), f(0));
-            }
-        }
-        assert_eq!(s.masks(), Some([7, 8, 49, 0]));
-        assert!(s.target(Some(1.)) < s.target(Some(200.)));
-    }
-    #[test]
-    fn bad_custom() {
-        let mut s = State::new();
-        s.configure(&json!({"face":"Своя рожица","symbols":"?"}));
-        assert!(s.masks().is_none());
-        assert!(s.action("status").is_err());
-        s.configure(&json!({"face":"Котик","symbols":"?"}));
-        assert_eq!(s.masks(), Some(FACES[9]));
-    }
-    #[test]
-    fn fresh_install() {
-        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
-        let mut defaults = json!({});
-        for item in manifest["settings"].as_array().unwrap() {
-            defaults[item["key"].as_str().unwrap()] = item["default"].clone();
-        }
-        assert_eq!(
-            defaults,
-            json!({"face":"Котик","symbols":"","blink":true,"time":0,
-            "music":true,"auto":true,"brightness":100,"minimum":5,"daylight":200})
-        );
-        let mut s = State::new();
-        for config in [None, Some(json!({})), Some(defaults)] {
-            if let Some(v) = config {
-                s.configure(&v);
-            }
-            assert_eq!(s.label(), "Котик");
-            assert_eq!(s.masks(), Some(FACES[9]));
-            assert!(s.custom_name.is_empty() && s.music && s.auto && s.blink);
-            assert_eq!(s.time, 0);
-            assert_eq!(s.daylight, 200.);
-            assert_eq!(s.target(Some(0.)), 13.);
-            assert_eq!(s.target(Some(200.)), 255.);
-        }
-    }
-    #[test]
-    fn clock_is_opt_in() {
-        let mut s = State::new();
-        s.configure(&json!({"symbols":"oo"}));
-        assert_eq!(s.time, 0);
-        s.configure(&json!({"time":5}));
-        assert_eq!(s.time, 5);
-    }
-    #[test]
-    fn daylight_curve() {
-        let mut s = State::new();
-        s.configure(&json!({"brightness":100,"minimum":5,"daylight":200}));
-        assert_eq!(s.target(Some(0.)), 13.);
-        assert_eq!(s.target(Some(200.)), 255.);
-        assert!(s.target(Some(5.)) < s.target(Some(50.)));
-        assert_eq!(s.target(Some(2000.)), 255.);
-        assert_eq!(s.target(None), 255.);
-        assert_eq!(s.target(Some(f32::NAN)), 255.);
-    }
-    #[test]
-    fn limits() {
-        let mut s = State::new();
-        s.configure(&json!({"brightness":10,"minimum":50}));
-        assert_eq!(s.target(Some(0.)), 26.);
-        s.configure(&json!({"auto":false,"brightness":60}));
-        assert_eq!(s.target(Some(0.)), 153.);
-    }
-    #[test]
-    fn ignores_legacy_rotation() {
-        let mut s = State::new();
-        s.configure(&json!({"face":"Котик","rotate":true,"interval":3}));
-        s.since = Instant::now() - Duration::from_secs(46);
-        assert_eq!(s.selected, 9);
-        assert_eq!(s.labels[s.selected], "Котик");
-    }
-    #[test]
-    fn dialog() {
-        let mut s = State::new();
-        s.event(&json!({"type":"dialog.listening"}));
-        assert!(s.until > Instant::now());
-    }
 }
