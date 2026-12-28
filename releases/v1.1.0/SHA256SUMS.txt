@@ -1,1 +1,1 @@
-02e1131a01b59cfbf645c525faa216db1fb34902575870541b6f9ca7bbeda118  jarvis-plugin-arm64.zip
+f3fc3ff407b1fa57ce67f9066dc5ff03007681067fb888cc790744ab5340ec25  jarvis-plugin-arm64.zip
