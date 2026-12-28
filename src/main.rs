@@ -195,6 +195,8 @@ fn animate(state: Shared, dry: bool) {
     let mut display = device::Clock::default();
     let mut audio = [device::Audio::default(), device::Audio::default()];
     let mut quiet = Instant::now();
+    // Let the outgoing plugin and the installer's short-lived probe finish.
+    let start_at = quiet + Duration::from_millis(350);
     let mut poll = quiet;
     let mut sample_at = quiet;
     let mut previous = quiet;
@@ -251,6 +253,8 @@ fn animate(state: Shared, dry: bool) {
         }
         let idle = if !on {
             Some("Рожицы выключены")
+        } else if now < start_at {
+            Some("Ожидаю готовности дисплея")
         } else if masks.is_none() {
             Some("Исправьте знаки в настройках рожицы")
         } else if paused {
