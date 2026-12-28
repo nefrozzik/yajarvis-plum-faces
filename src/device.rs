@@ -25,8 +25,6 @@ pub fn supported() -> bool {
 pub struct Audio {
     #[cfg(target_os = "linux")]
     mapping: Option<Mapping>,
-    #[cfg(target_os = "linux")]
-    hash: Option<u64>,
     pub pcm: Vec<i32>,
 }
 #[cfg(target_os = "linux")]
@@ -51,15 +49,17 @@ impl Audio {
         } else {
             (1025, 61440)
         };
+        // Unit tests never touch either of the system playback keys.
+        #[cfg(test)]
+        let key = tests::private_key(key);
         let id = unsafe { libc::shmget(key, 0, 0o444) };
         if id < 0 {
             self.mapping = None;
-            self.hash = None;
             return false;
         }
-        if self.mapping.as_ref().is_none_or(|m| m.id != id) {
+        let mut changed = self.mapping.as_ref().is_none_or(|m| m.id != id);
+        if changed {
             self.mapping = None;
-            self.hash = None;
             let mut ds: libc::shmid_ds = unsafe { std::mem::zeroed() };
             if unsafe { libc::shmctl(id, libc::IPC_STAT, &mut ds) } != 0 || ds.shm_segsz != bytes {
                 return false;
@@ -76,15 +76,12 @@ impl Audio {
             self.pcm.resize(bytes / 4, 0);
         }
         let m = self.mapping.as_ref().unwrap();
-        let mut h = 0u64;
         for (i, sample) in self.pcm.iter_mut().take(m.len).enumerate() {
             let v = unsafe { m.ptr.add(i).read_volatile() };
+            changed |= *sample != v;
             *sample = v;
-            if i % 31 == 0 {
-                h = h.rotate_left(7) ^ (v as u32 as u64);
-            }
         }
-        self.hash.replace(h) != Some(h)
+        changed
     }
     #[cfg(not(target_os = "linux"))]
     pub fn refresh(&mut self, _source: usize) -> bool {
@@ -206,12 +203,17 @@ impl Clock {
     pub fn release(&mut self) {
         if let Some((start, saved)) = self.saved.take() {
             let restore = advanced(saved, minutes().saturating_sub(start));
+            let _ = fs::remove_file(CACHE);
+            if !snapshot().is_some_and(|cur| {
+                cur[..28] == self.last[..28] || mixed(&cur, &self.last, &saved, &restore)
+            }) {
+                return;
+            }
             for (i, &v) in restore.iter().enumerate() {
                 if v != self.last[i] && segment(i) == Some(self.last[i]) {
                     write_led(i, v);
                 }
             }
-            let _ = fs::remove_file(CACHE);
         }
     }
     pub fn show(&mut self, frame: Screen) -> bool {
@@ -282,25 +284,125 @@ impl Drop for Clock {
     }
 }
 
-const SENSOR: &str = "/sys/bus/iio/devices/iio:device0";
-pub fn lux() -> Option<f32> {
-    if fs::read_to_string(format!("{SENSOR}/name")).ok()?.trim() != "ltr308als01" {
-        return None;
+fn sensor_lux(root: &Path) -> Option<f32> {
+    for entry in fs::read_dir(root).ok()?.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("iio:device")
+        {
+            continue;
+        }
+        let dir = entry.path();
+        if !fs::read_to_string(dir.join("name")).is_ok_and(|s| s.trim() == "ltr308als01") {
+            continue;
+        }
+        let read = |field: &str| {
+            fs::read_to_string(dir.join(format!("in_intensity_{field}")))
+                .ok()?
+                .trim()
+                .parse::<f32>()
+                .ok()
+        };
+        if let (Some(1.), Some(raw), Some(scale)) = (read("en"), read("raw"), read("scale"))
+            && raw >= 0.
+            && scale > 0.
+            && (raw * scale).is_finite()
+        {
+            return Some(raw * scale);
+        }
     }
-    let read = |k: &str| {
-        fs::read_to_string(format!("{SENSOR}/in_intensity_{k}"))
-            .ok()?
-            .trim()
-            .parse::<f32>()
-            .ok()
-    };
-    let raw = read("raw")?;
-    let scale = read("scale")?;
-    (read("en") == Some(1.) && raw >= 0. && scale > 0.).then_some(raw * scale)
+    None
+}
+pub fn lux() -> Option<f32> {
+    sensor_lux(Path::new("/sys/bus/iio/devices"))
 }
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    pub(super) fn private_key(key: i32) -> i32 {
+        0x54000000 + (std::process::id() as i32 & 0x7ffff) * 2 + (key & 1)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn playback_mapping_and_reconnect() {
+        struct TestShm(i32, *mut i32);
+        impl Drop for TestShm {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::shmctl(self.0, libc::IPC_RMID, std::ptr::null_mut());
+                    libc::shmdt(self.1.cast());
+                }
+            }
+        }
+        fn create(key: i32, bytes: usize) -> TestShm {
+            let id = unsafe {
+                libc::shmget(
+                    private_key(key),
+                    bytes,
+                    libc::IPC_CREAT | libc::IPC_EXCL | 0o600,
+                )
+            };
+            assert!(id >= 0);
+            let ptr = unsafe { libc::shmat(id, std::ptr::null(), 0) };
+            let block = TestShm(id, ptr.cast());
+            assert_ne!(ptr as isize, -1);
+            block
+        }
+        let mut audio = Audio::default();
+        for (src, key, bytes) in [(0, 1025, 61440), (1, 672212, 30720)] {
+            let wrong = create(key, 4096);
+            assert!(!audio.refresh(src));
+            drop(wrong);
+            for _ in 0..2 {
+                let area = create(key, bytes);
+                assert!(audio.refresh(src));
+                assert!(!audio.refresh(src));
+                assert_eq!(audio.pcm.len(), bytes / 4);
+                let samples = unsafe { std::slice::from_raw_parts_mut(area.1, bytes / 4) };
+                samples[1] = 100;
+                assert!(audio.refresh(src));
+                assert!(!audio.refresh(src));
+                for (i, v) in samples.iter_mut().enumerate() {
+                    *v = ((i as f32 * 0.006).sin() * 4500.) as i32;
+                }
+                assert!(audio.refresh(src));
+                drop(area);
+                assert!(!audio.refresh(src));
+            }
+        }
+    }
+
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sensor_may_have_another_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "{}-lux-{}",
+            env!("CARGO_PKG_NAME"),
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let other = dir.join("iio:device0");
+        let sensor = dir.join("iio:device3");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("name"), "other").unwrap();
+        assert_eq!(sensor_lux(&dir), None);
+        fs::create_dir(&sensor).unwrap();
+        for (k, v) in [
+            ("name", "ltr308als01"),
+            ("in_intensity_en", "1"),
+            ("in_intensity_raw", "40"),
+            ("in_intensity_scale", "0.5"),
+        ] {
+            fs::write(sensor.join(k), v).unwrap();
+        }
+        assert_eq!(sensor_lux(&dir), Some(20.));
+        fs::write(sensor.join("in_intensity_en"), "0").unwrap();
+        assert_eq!(sensor_lux(&dir), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
     fn frames() -> (Screen, Screen) {
         let clock = crate::frame(0, [6, 127, 102, 63], 65, false, 0);
         let cat = crate::frame(9, crate::FACES[9], 120, false, 0);

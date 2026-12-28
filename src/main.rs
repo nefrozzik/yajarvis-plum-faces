@@ -61,6 +61,7 @@ fn seconds() -> u64 {
 struct State {
     labels: Vec<String>,
     selected: usize,
+    custom_selected: bool,
     custom: Result<[u8; 4], String>,
     custom_name: String,
     brightness: u8,
@@ -78,12 +79,13 @@ struct State {
 }
 impl State {
     fn new() -> Self {
-        let j: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
-        let labels = serde_json::from_value(j["settings"][0]["options"].clone()).unwrap();
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        let labels = serde_json::from_value(manifest["settings"][0]["options"].clone()).unwrap();
         let now = Instant::now();
         Self {
             labels,
             selected: 9,
+            custom_selected: false,
             custom: symbols::parse(""),
             custom_name: String::new(),
             brightness: 255,
@@ -102,18 +104,17 @@ impl State {
     }
     fn configure(&mut self, v: &Value) {
         let n = |key: &str, d: u64, min, max| v[key].as_u64().unwrap_or(d).clamp(min, max);
-        self.selected = self
-            .labels
-            .iter()
-            .position(|label| v["face"] == label.as_str())
-            .unwrap_or(9);
-        let input = v["symbols"].as_str().unwrap_or("");
-        self.custom = symbols::parse(input);
-        self.custom_name = input
-            .chars()
-            .take(4)
-            .map(|c| if c.is_whitespace() { '·' } else { c })
-            .collect();
+        if let Some(name) = v["face"].as_str() {
+            self.selected = self
+                .labels
+                .iter()
+                .position(|label| name == label)
+                .unwrap_or(9);
+            self.custom_selected = self.selected == FACES.len();
+        }
+        if let Some(input) = v["symbols"].as_str() {
+            self.set_symbols(input);
+        }
         self.brightness = ((n("brightness", 100, 1, 100) * 255 + 50) / 100) as u8;
         self.minimum = (((n("minimum", 5, 1, 100) * 255 + 50) / 100) as u8).min(self.brightness);
         self.daylight = n("daylight", 200, 10, 1000) as f32;
@@ -122,6 +123,58 @@ impl State {
         self.music = v["music"].as_bool().unwrap_or(true);
         self.blink = v["blink"].as_bool().unwrap_or(true);
         self.since = Instant::now();
+    }
+    fn set_symbols(&mut self, input: &str) {
+        self.custom = symbols::parse(input);
+        self.custom_name = input
+            .chars()
+            .take(4)
+            .map(|c| if c.is_whitespace() { '·' } else { c })
+            .collect();
+    }
+    fn restore_choice(&mut self) {
+        let Some(v) = fs::read("face-choice.json")
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        else {
+            return;
+        };
+        if let Some(text) = v["symbols"].as_str().filter(|v| symbols::parse(v).is_ok()) {
+            self.set_symbols(text);
+        }
+    }
+    fn input_prompt(&self, reason: &str) -> Value {
+        let previous = if self.custom.is_ok() {
+            format!(" Сохранено «{}».", self.custom_name)
+        } else {
+            String::new()
+        };
+        json!({"message":format!("{reason}{previous} Пробел или · оставляет место пустым. Например, ·oo по центру."),
+            "prompt":{"step":"symbols","type":"text","label":"Своя рожица из знаков (1–4 знака)"}})
+    }
+    fn edit_symbols(&mut self, p: &Value) -> Value {
+        if p["step"].as_str().unwrap_or("") != "symbols" {
+            return self.input_prompt("Введите от 1 до 4 знаков.");
+        }
+        let text = p["value"].as_str().unwrap_or("");
+        if let Err(e) = symbols::parse(text) {
+            return self.input_prompt(&e);
+        }
+        let idx = FACES.len();
+        let choice = json!({"face":self.labels[idx],"symbols":text});
+        if fs::write("face-choice.json.new", choice.to_string())
+            .and_then(|_| fs::rename("face-choice.json.new", "face-choice.json"))
+            .is_err()
+        {
+            return json!({"message":"Не удалось сохранить выражение."});
+        }
+        self.set_symbols(text);
+        if self.custom_selected {
+            self.selected = idx;
+            json!({"message":self.action("show").unwrap_or_else(|e|e)})
+        } else {
+            json!({"message":format!("Сохранено «{}». Для показа выберите «Своя рожица» в настройке «Выражение».", self.custom_name)})
+        }
     }
     fn masks(&self) -> Option<[u8; 4]> {
         FACES
@@ -151,7 +204,7 @@ impl State {
             && self.selected == FACES.len()
             && let Err(e) = &self.custom
         {
-            return Err(e.clone());
+            return Ok(format!("{e} Нажмите «Изменить знаки»."));
         }
         if a == "status" {
             return Ok(self.status.clone());
@@ -308,6 +361,7 @@ fn main() -> io::Result<()> {
         return write(&mut w, json!({"error":"Нужна Станция Лайт 2 с часами"}));
     }
     let mut s = State::new();
+    s.restore_choice();
     s.configure(&init["params"]["settings"]);
     let state = Arc::new(Mutex::new(s));
     let shared = state.clone();
@@ -320,6 +374,9 @@ fn main() -> io::Result<()> {
                 let mut s = state.lock().unwrap();
                 match req["method"].as_str().unwrap_or("") {
                     "shutdown" => break,
+                    "panel.action" if p["action"] == "edit-symbols" => {
+                        json!({"result":s.edit_symbols(p)})
+                    }
                     "panel.action" => match s.action(p["action"].as_str().unwrap_or("")) {
                         Ok(m) => json!({"result":{"message":m}}),
                         Err(e) => json!({"error":e}),
@@ -357,8 +414,8 @@ mod tests {
             let f = frame(i, FACES[i], 54, false, 0);
             assert_eq!(&f[28..], &[0, 0, 0]);
             assert!(f[..28].chunks(7).all(|c| c.contains(&54)));
-            for j in 0..i {
-                assert_ne!(f, frame(j, FACES[j], 54, false, 0));
+            for (j, other) in FACES.iter().enumerate().take(i) {
+                assert_ne!(f, frame(j, *other, 54, false, 0));
             }
         }
     }
@@ -400,9 +457,36 @@ mod tests {
         let mut s = State::new();
         s.configure(&json!({"face":"Своя рожица","symbols":"?"}));
         assert!(s.masks().is_none());
-        assert!(s.action("status").is_err());
+        assert!(s.action("status").unwrap().contains("Изменить знаки"));
         s.configure(&json!({"face":"Котик","symbols":"?"}));
         assert_eq!(s.masks(), Some(FACES[9]));
+    }
+    #[test]
+    fn explicit_editor() {
+        let mut s = State::new();
+        s.enabled = true;
+        for label in s.labels.clone() {
+            s.configure(&json!({"face":label,"symbols":"·oo"}));
+            let original = s.masks();
+            assert_eq!(s.edit_symbols(&json!({}))["prompt"]["type"], "text");
+            for bad in ["", "    ", "?", "12345"] {
+                assert_eq!(
+                    s.edit_symbols(&json!({"step":"symbols","value":bad}))["prompt"]["step"],
+                    "symbols"
+                );
+                assert_eq!(s.masks(), original);
+            }
+            assert!(s.action("show").unwrap().contains(s.label()));
+        }
+        let m: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        assert_eq!(m["settings"][0]["key"], "face");
+        assert!(
+            m["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == "edit-symbols" && a["label"] == "Изменить знаки")
+        );
     }
     #[test]
     fn fresh_install() {
@@ -414,7 +498,7 @@ mod tests {
         }
         assert_eq!(
             defaults,
-            json!({"face":"Котик","symbols":"","blink":true,"time":0,
+            json!({"face":"Котик","blink":true,"time":0,
             "music":true,"auto":true,"brightness":100,"minimum":5,"daylight":200})
         );
         let mut s = State::new();

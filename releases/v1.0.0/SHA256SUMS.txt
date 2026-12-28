@@ -1,1 +1,1 @@
-5ff25a2e8cd23221fa7d46e18a381321479ce1481aa58b81fdb1c82f4d32d5f8  jarvis-plugin-arm64.zip
+5ff25a2e8cd23221fa7d46e18a381321479ce1481aa58b81fdb1c82f4d32d5f8  plum-faces-v1.0.0-arm64.zip
